@@ -1,0 +1,1874 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Estate Jewelry Buyer Portal</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Lato:wght@400;700;900&display=swap" rel="stylesheet">
+
+<!-- Firebase SDKs -->
+<script type="module">
+import { initializeApp }                        from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js';
+import { getAnalytics }                         from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-analytics.js';
+import {
+  getAuth, GoogleAuthProvider, signInWithPopup,
+  signOut, onAuthStateChanged,
+} from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js';
+import {
+  getFirestore, collection, doc, getDoc, getDocs,
+  setDoc, addDoc, updateDoc, deleteDoc,
+  query, where, orderBy, onSnapshot,
+  serverTimestamp, Timestamp
+} from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js';
+// Vercel API routes handle backend logic — no Firebase Functions needed
+
+/* ══════════════════════════════════════════════
+   FIREBASE CONFIG
+══════════════════════════════════════════════ */
+const firebaseConfig = {
+  apiKey:            "AIzaSyBHdyA3ZWaFcFbmsfuVnxs-DTRHgA9N0Ic",
+  authDomain:        "jewelry-buyer-portal.firebaseapp.com",
+  projectId:         "jewelry-buyer-portal",
+  storageBucket:     "jewelry-buyer-portal.firebasestorage.app",
+  messagingSenderId: "919870172810",
+  appId:             "1:919870172810:web:5d0d6f8c323771f1c88773",
+  measurementId:     "G-F1QCBGY4EY"
+};
+
+const app       = initializeApp(firebaseConfig);
+const analytics = getAnalytics(app);
+const auth      = getAuth(app);
+const db        = getFirestore(app);
+
+const gProvider = new GoogleAuthProvider();
+gProvider.setCustomParameters({ hd: 'bebllp.com' }); // restrict to company domain
+
+/* ══════════════════════════════════════════════
+   CONSTANTS
+══════════════════════════════════════════════ */
+const SOURCES = ['VDP','Store Postcard','Social Media','Word of Mouth','Other'];
+const YEARS   = ['2018','2019','2020','2021','2022','2023','2024','2025'];
+
+/* ══════════════════════════════════════════════
+   APP STATE
+══════════════════════════════════════════════ */
+const S = {
+  me:         null,   // current user profile from Firestore
+  authUser:   null,   // Firebase Auth user object
+  nav:        'dashboard',
+  year:       String(new Date().getFullYear()),
+  adminTab:   'users',
+  // live Firestore data (populated by listeners)
+  users:      [],
+  stores:     [],
+  events:     [],
+  shipments:  [],
+  toasts:     [],
+  // unsub functions for Firestore listeners
+  _unsubs: [],
+};
+
+/* ══════════════════════════════════════════════
+   UTILITIES
+══════════════════════════════════════════════ */
+let _toastId = 0;
+function toast(msg, type='ok') {
+  const id = ++_toastId;
+  S.toasts.push({ id, msg, type });
+  R();
+  setTimeout(() => { S.toasts = S.toasts.filter(t => t.id !== id); R(); }, 3500);
+}
+
+const $f  = (n, dec=0) => '$' + (dec ? parseFloat(n).toFixed(dec) : Math.round(n)).toLocaleString();
+const pct = (n, d=1)   => parseFloat(n).toFixed(d) + '%';
+
+function detectCarrier(raw) {
+  const n = (raw || '').replace(/[\s\-]/g, '');
+  if (/^1Z[A-Z0-9]{16}$/i.test(n))                  return 'ups';
+  if (/^(9[2-8]\d{18,20}|\d{20}|\d{22})$/.test(n))  return 'usps';
+  if (/^(\d{12}|\d{15}|96\d{18,20})$/.test(n))       return 'fedex';
+  if (n.length >= 16 && /^\d+$/.test(n))              return 'usps';
+  return 'unknown';
+}
+
+function carrierBadge(c) {
+  const m = { ups:'<span class="c-ups">UPS</span>', usps:'<span class="c-usps">USPS</span>', fedex:'<span class="c-fedex">FedEx</span>' };
+  return m[c] || '<span class="c-unk">???</span>';
+}
+
+function evTotals(ev) {
+  let c=0, p=0, d10=0, d5=0;
+  (ev.days||[]).forEach(d => { c+=d.customers||0; p+=d.purchases||0; d10+=d.dollars10||0; d5+=d.dollars5||0; });
+  return { customers:c, purchases:p, spend:d10+d5, commission:d10*.10+d5*.05, closeRate:c?p/c:0 };
+}
+
+function storeYearStats(sid, yr) {
+  const evts = S.events.filter(e => e.storeId===sid && (e.startDate||'').startsWith(yr));
+  let c=0, p=0, sp=0;
+  evts.forEach(e => { const t=evTotals(e); c+=t.customers; p+=t.purchases; sp+=t.spend; });
+  return { events:evts.length, customers:c, purchases:p, spend:sp, closeRate:c?p/c:0 };
+}
+
+function yearEvents(yr) { return S.events.filter(e => (e.startDate||'').startsWith(yr)); }
+
+/* ══════════════════════════════════════════════
+   FIRESTORE LISTENERS (real-time)
+══════════════════════════════════════════════ */
+function startListeners() {
+  // Clean up any existing listeners
+  S._unsubs.forEach(u => u());
+  S._unsubs = [];
+
+  // Users
+  S._unsubs.push(onSnapshot(collection(db,'users'), snap => {
+    S.users = snap.docs.map(d => ({ id:d.id, ...d.data() }));
+    R();
+  }));
+
+  // Stores
+  S._unsubs.push(onSnapshot(query(collection(db,'stores'), orderBy('name')), snap => {
+    S.stores = snap.docs.map(d => ({ id:d.id, ...d.data() }));
+    R();
+  }));
+
+  // Events + their days subcollection
+  S._unsubs.push(onSnapshot(query(collection(db,'events'), orderBy('startDate','desc')), async snap => {
+    const eventsRaw = snap.docs.map(d => ({ id:d.id, ...d.data(), days:[] }));
+    // Fetch days for each event
+    for (const ev of eventsRaw) {
+      const daysSnap = await getDocs(collection(db,'events',ev.id,'days'));
+      ev.days = daysSnap.docs.map(d => ({ id:d.id, ...d.data() })).sort((a,b)=>a.day-b.day);
+    }
+    S.events = eventsRaw;
+    R();
+  }));
+
+  // Shipments
+  S._unsubs.push(onSnapshot(query(collection(db,'shipments'), orderBy('date','desc')), snap => {
+    S.shipments = snap.docs.map(d => ({ id:d.id, ...d.data() }));
+    R();
+  }));
+}
+
+function stopListeners() {
+  S._unsubs.forEach(u => u());
+  S._unsubs = [];
+}
+
+/* ══════════════════════════════════════════════
+   AUTH STATE
+══════════════════════════════════════════════ */
+onAuthStateChanged(auth, async firebaseUser => {
+  if (firebaseUser) {
+    // Check domain restriction
+    const email = firebaseUser.email || '';
+    if (!email.endsWith('@bebllp.com')) {
+      toast('Access restricted to @bebllp.com accounts.', 'err');
+      await signOut(auth);
+      return;
+    }
+    S.authUser = firebaseUser;
+    // Load or create user profile in Firestore
+    const uRef = doc(db, 'users', firebaseUser.uid);
+    const uSnap = await getDoc(uRef);
+    if (!uSnap.exists()) {
+      // First sign-in — create profile (pending admin role assignment)
+      await setDoc(uRef, {
+        name:       firebaseUser.displayName || email.split('@')[0],
+        email:      email,
+        photoURL:   firebaseUser.photoURL || '',
+        role:       'pending',
+        active:     false,
+        notify:     false,
+        phone:      '',
+        createdAt:  serverTimestamp(),
+      });
+      S.me = { id: firebaseUser.uid, role:'pending', active:false, name: firebaseUser.displayName, email };
+      toast('Account created — waiting for admin activation.', 'inf');
+    } else {
+      S.me = { id: firebaseUser.uid, ...uSnap.data() };
+      if (!S.me.active) {
+        toast('Your account is inactive. Contact an admin.', 'err');
+        await signOut(auth);
+        return;
+      }
+    }
+    startListeners();
+    R();
+  } else {
+    S.authUser = null;
+    S.me = null;
+    stopListeners();
+    R();
+  }
+});
+
+/* ══════════════════════════════════════════════
+   AUTH ACTIONS
+══════════════════════════════════════════════ */
+async function signInWithGoogle() {
+  try {
+    await signInWithPopup(auth, gProvider);
+    // onAuthStateChanged handles the rest
+  } catch(err) {
+    if (err.code === 'auth/popup-closed-by-user') {
+      // User closed the popup — do nothing
+    } else {
+      toast(err.message || 'Sign-in failed.', 'err');
+    }
+  }
+}
+
+async function doSignOut() {
+  stopListeners();
+  await signOut(auth);
+  S.nav = 'dashboard';
+}
+
+/* ══════════════════════════════════════════════
+   MAIN RENDER
+══════════════════════════════════════════════ */
+function R() {
+  const root = document.getElementById('app');
+  if (!S.authUser || !S.me) {
+    root.innerHTML = renderToasts() + renderLogin();
+    bindLogin();
+    return;
+  }
+  root.innerHTML = renderToasts() + renderShell();
+}
+
+function renderToasts() {
+  if (!S.toasts.length) return '';
+  const icons = { ok:'✓', err:'✕', inf:'ℹ' };
+  return `<div class="toast-stack">${S.toasts.map(t =>
+    `<div class="toast toast-${t.type}">${icons[t.type]||'•'} ${t.msg}</div>`
+  ).join('')}</div>`;
+}
+
+/* ══════════════════════════════════════════════
+   LOGIN SCREEN
+══════════════════════════════════════════════ */
+function renderLogin() {
+  return `
+  <div class="login-wrap">
+    <div class="login-box">
+      <div class="login-gem">◆</div>
+      <h1>Estate Jewelry Portal</h1>
+      <p class="sub">bebllp.com · Buyer Management</p>
+      <button class="btn-google btn-full" onclick="signInWithGoogle()">
+        <svg width="18" height="18" viewBox="0 0 48 48">
+          <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/>
+          <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/>
+          <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/>
+          <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.18 1.48-4.97 2.35-8.16 2.35-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/>
+        </svg>
+        Sign in with Google
+      </button>
+      <p style="text-align:center;font-size:12px;color:var(--fog);margin-top:14px">Restricted to @bebllp.com accounts</p>
+    </div>
+  </div>`;
+}
+
+function bindLogin() { /* nothing needed — button uses onclick */ }
+
+/* ══════════════════════════════════════════════
+   APP SHELL
+══════════════════════════════════════════════ */
+function renderShell() {
+  const isAdmin = S.me?.role === 'admin';
+  const navItems = [
+    { id:'dashboard', icon:'▦', label:'Dashboard' },
+    { id:'events',    icon:'◎', label:'Events' },
+    { id:'dayentry',  icon:'✎', label:'Enter Day Data' },
+    ...(isAdmin ? [
+      { section:'Admin' },
+      { id:'admin',      icon:'⊞', label:'Admin Panel' },
+      { id:'stores',     icon:'⊟', label:'Stores' },
+      { id:'historical', icon:'⊕', label:'Historical Data' },
+    ] : []),
+    { section:'Tools' },
+    { id:'shipping', icon:'⬡', label:'Shipping' },
+    { id:'settings', icon:'⚙', label:'Settings' },
+  ];
+
+  const titles = {
+    dashboard:'Dashboard', events:'Events', dayentry:'Enter Day Data',
+    admin:'Admin Panel', stores:'Jewelry Stores', historical:'Historical Data',
+    shipping:'Shipping', settings:'Settings'
+  };
+
+  const yearSel = S.nav === 'dashboard' ? `
+    <div class="flex-gap">
+      <span style="font-size:12px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--mist)">Year</span>
+      <select onchange="S.year=this.value;R()" style="width:88px;padding:7px 28px 7px 10px;font-size:13px">
+        ${YEARS.map(y => `<option${y===S.year?' selected':''}>${y}</option>`).join('')}
+      </select>
+    </div>` : '';
+
+  const pages = {
+    dashboard: renderDashboard, events: renderEvents,
+    dayentry: renderDayEntry, admin: renderAdmin,
+    stores: renderStores, historical: renderHistorical,
+    shipping: renderShipping, settings: renderSettings,
+  };
+
+  return `
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="sidebar-logo">
+        <span class="gem-mark">◆</span>
+        <span class="app-name">Estate Jewelry</span>
+        <span class="app-sub">Buyer Portal</span>
+      </div>
+      <nav class="sidebar-nav">
+        ${navItems.map(n => n.section
+          ? `<div class="nav-group-label">${n.section}</div>`
+          : `<div class="nav-item${S.nav===n.id?' active':''}" onclick="S.nav='${n.id}';R()">
+               <span class="ni-icon">${n.icon}</span>${n.label}
+             </div>`
+        ).join('')}
+      </nav>
+      <div class="sidebar-footer">
+        ${S.me.photoURL ? `<img src="${S.me.photoURL}" style="width:32px;height:32px;border-radius:50%;margin-bottom:8px;display:block">` : ''}
+        <div class="sidebar-user-name">${S.me.name || S.me.email}</div>
+        <div class="sidebar-user-role">${S.me.role}</div>
+        <button class="btn-ghost btn-sm btn-full"
+          style="border-color:rgba(255,255,255,.15);color:rgba(255,255,255,.4);margin-top:8px"
+          onclick="doSignOut()">Sign Out</button>
+      </div>
+    </aside>
+    <div class="main">
+      <div class="topbar">
+        <div class="topbar-title">${titles[S.nav]||''}</div>
+        <div class="flex-gap">
+          ${yearSel}
+          <span style="font-size:13px;color:var(--mist)">Hi, ${(S.me.name||'').split(' ')[0]}</span>
+        </div>
+      </div>
+      <div class="page">${(pages[S.nav]||renderDashboard)()}</div>
+    </div>
+  </div>`;
+}
+
+/* ══════════════════════════════════════════════
+   DASHBOARD  (real-time via S.events / S.stores)
+══════════════════════════════════════════════ */
+function renderDashboard() {
+  const yr    = S.year;
+  const evts  = yearEvents(yr);
+  let tSpend=0, tCust=0, tPurch=0, tComm=0;
+  evts.forEach(e => { const t=evTotals(e); tSpend+=t.spend; tCust+=t.customers; tPurch+=t.purchases; tComm+=t.commission; });
+  const overall = tCust ? tPurch/tCust*100 : 0;
+  const buyers  = S.users.filter(u => u.role==='buyer');
+
+  const storeRows = S.stores.map(s => {
+    const st = storeYearStats(s.id, yr);
+    if (!st.events) return '';
+    const cp  = st.closeRate*100;
+    const col = cp>=65 ? 'var(--green)' : cp>=50 ? 'var(--amber)' : 'var(--red)';
+    return `<tr>
+      <td><div class="td-name">${s.name}</div><div class="td-sub">${s.city}, ${s.state}</div></td>
+      <td>${st.events}</td>
+      <td style="font-weight:700">${$f(st.spend)}</td>
+      <td>
+        <div class="flex-gap" style="gap:8px">
+          <span style="font-weight:700;color:${col};min-width:42px">${pct(cp)}</span>
+          <div class="pbar" style="flex:1;min-width:60px">
+            <div class="pbar-fill${cp>=65?' jade':cp<50?' ruby':''}" style="width:${Math.min(cp,100)}%"></div>
+          </div>
+        </div>
+      </td>
+    </tr>`;
+  }).filter(Boolean);
+
+  const srcT = {};
+  SOURCES.forEach(s => { srcT[s] = evts.reduce((a,e) => a+e.days.reduce((b,d) => b+(d.sources?.[s]||0), 0), 0); });
+
+  const buyerRows = buyers.map(b => {
+    // Count actual event days where this buyer submitted data
+    const daysWorked = S.events.filter(e => (e.startDate||'').startsWith(yr))
+      .reduce((cnt, e) => cnt + e.days.filter(d => d.enteredBy===b.id || d.enteredBy===b.email).length, 0);
+    return `<tr>
+      <td class="td-name">${b.name}</td>
+      <td style="font-weight:700;color:var(--green)">${daysWorked}</td>
+      <td><div class="pbar"><div class="pbar-fill" style="width:${Math.min(daysWorked/90*100,100)}%"></div></div></td>
+    </tr>`;
+  });
+
+  if (!evts.length) return `
+    <div class="g4 mb20">${['Total Spend '+yr,'Events Done','Close Rate','Active Buyers'].map(l =>
+      `<div class="stat-card"><div class="stat-label">${l}</div><div class="stat-val">—</div></div>`).join('')}
+    </div>
+    <div class="card"><div class="empty"><span class="empty-icon">📊</span>
+      <p>No events for ${yr}. Select a different year or add events.</p></div></div>`;
+
+  return `
+  <div class="g4 mb20">
+    <div class="stat-card"><div class="stat-label">Total Spend ${yr}</div><div class="stat-val">${$f(tSpend)}</div><div class="stat-sub">Commission: ${$f(tComm)}</div></div>
+    <div class="stat-card"><div class="stat-label">Events Complete</div><div class="stat-val">${evts.filter(e=>e.days.length===3).length}</div><div class="stat-sub">${evts.length} total this year</div></div>
+    <div class="stat-card"><div class="stat-label">Overall Close Rate</div><div class="stat-val">${pct(overall)}</div><div class="stat-sub">${tPurch.toLocaleString()} purch / ${tCust.toLocaleString()} seen</div></div>
+    <div class="stat-card"><div class="stat-label">Active Buyers</div><div class="stat-val">${buyers.length}</div><div class="stat-sub">${S.users.filter(u=>u.role==='admin').length} admin(s)</div></div>
+  </div>
+  <div class="g2 mb20">
+    <div class="card card-accent">
+      <div class="card-title">Store Performance — ${yr}</div>
+      <div class="tbl-wrap"><table>
+        <thead><tr><th>Store</th><th>Events</th><th>Spend</th><th>Close %</th></tr></thead>
+        <tbody>${storeRows.join('')||'<tr><td colspan="4" style="text-align:center;color:var(--fog);padding:24px">No store data this year</td></tr>'}</tbody>
+      </table></div>
+    </div>
+    <div class="card card-accent">
+      <div class="card-title">Days Worked Per Buyer — ${yr}</div>
+      <div class="tbl-wrap"><table>
+        <thead><tr><th>Buyer</th><th>Days</th><th>Activity</th></tr></thead>
+        <tbody>${buyerRows.length ? buyerRows.join('') : '<tr><td colspan="3" style="text-align:center;color:var(--fog);padding:24px">No buyer data yet</td></tr>'}</tbody>
+      </table></div>
+    </div>
+  </div>
+  <div class="card card-accent">
+    <div class="card-title">Lead Sources — ${yr}</div>
+    <div class="g5">
+      ${SOURCES.map(s => {
+        const n = srcT[s]||0;
+        const p = tCust ? (n/tCust*100).toFixed(1) : '0.0';
+        return `<div style="text-align:center;background:var(--cream2);border-radius:var(--r);padding:16px 8px">
+          <div style="font-size:26px;font-weight:900;color:var(--green)">${p}%</div>
+          <div style="font-size:12px;font-weight:700;color:var(--ash);margin-top:4px">${s}</div>
+          <div style="font-size:11px;color:var(--fog);margin-top:2px">${n.toLocaleString()} customers</div>
+        </div>`;
+      }).join('')}
+    </div>
+  </div>`;
+}
+
+/* ══════════════════════════════════════════════
+   EVENTS
+══════════════════════════════════════════════ */
+function renderEvents() {
+  const isAdmin = S.me?.role === 'admin';
+  return `
+  <div class="sec-head">
+    <h2>All Events <span style="font-size:14px;color:var(--fog);font-weight:400">(${S.events.length} total)</span></h2>
+    <button class="btn-primary" onclick="showForm('ev-form')">+ Add Event</button>
+  </div>
+  <div id="ev-form" class="card mb20" style="display:none;border:2px solid var(--green3)">
+    <div class="card-title">New 3-Day Event</div>
+    <div class="g2">
+      <div class="field"><label class="field-label">Jewelry Store</label>
+        <select id="ef-store">
+          <option value="">Select store…</option>
+          ${S.stores.filter(s=>s.active).map(s=>`<option value="${s.id}">${s.name} — ${s.city}, ${s.state}</option>`).join('')}
+        </select>
+      </div>
+      <div class="field"><label class="field-label">Start Date</label>
+        <input type="date" id="ef-date">
+      </div>
+    </div>
+    <div class="flex-gap">
+      <button class="btn-primary" onclick="saveEvent()">Create Event</button>
+      <button class="btn-outline" onclick="hideForm('ev-form')">Cancel</button>
+    </div>
+  </div>
+  <div class="card">
+    <div class="tbl-wrap"><table>
+      <thead><tr><th>Store</th><th>Start Date</th><th>Days</th><th>Total Spend</th><th>Close %</th><th>Status</th>${isAdmin?'<th></th>':''}</tr></thead>
+      <tbody>
+        ${S.events.length === 0
+          ? `<tr><td colspan="7" style="text-align:center;padding:40px;color:var(--fog)">No events yet. Create your first event above.</td></tr>`
+          : S.events.map(ev => {
+            const s   = S.stores.find(x => x.id===ev.storeId);
+            const t   = evTotals(ev);
+            const cp  = t.closeRate*100;
+            const status = ev.days.length===3 ? ['Complete','jade'] : ev.days.length===0 ? ['Pending','silver'] : ['In Progress','gold'];
+            return `<tr>
+              <td><div class="td-name">${s?.name||'Unknown'}</div><div class="td-sub">${s?.city||''}, ${s?.state||''}</div></td>
+              <td>${ev.startDate||''}</td>
+              <td><div class="day-dots">${[1,2,3].map(d=>`<span class="dd ${ev.days.find(x=>x.day===d)?'dd-done':'dd-empty'}">${d}</span>`).join('')}</div></td>
+              <td style="font-weight:700">${$f(t.spend)}</td>
+              <td style="font-weight:700;color:${cp>=65?'var(--green)':cp>=50?'var(--amber)':'var(--red)'}">${t.customers?pct(cp):'—'}</td>
+              <td><span class="badge badge-${status[1]}">${status[0]}</span></td>
+              ${isAdmin?`<td><button class="btn-danger btn-xs" onclick="deleteEvent('${ev.id}')">Delete</button></td>`:''}
+            </tr>`;
+          }).join('')}
+      </tbody>
+    </table></div>
+  </div>`;
+}
+
+async function saveEvent() {
+  const sid  = document.getElementById('ef-store')?.value;
+  const date = document.getElementById('ef-date')?.value;
+  if (!sid || !date) { toast('Select a store and date.', 'err'); return; }
+  const store = S.stores.find(s => s.id===sid);
+  try {
+    await addDoc(collection(db,'events'), {
+      storeId:   sid,
+      storeName: store?.name||'',
+      startDate: date,
+      createdBy: S.me.id,
+      createdAt: serverTimestamp(),
+    });
+    toast('Event created.');
+    hideForm('ev-form');
+  } catch(err) { toast(err.message,'err'); }
+}
+
+async function deleteEvent(id) {
+  if (!confirm('Delete this event and all its data?')) return;
+  try {
+    await deleteDoc(doc(db,'events',id));
+    toast('Event deleted.');
+  } catch(err) { toast(err.message,'err'); }
+}
+
+/* ══════════════════════════════════════════════
+   DAY ENTRY
+══════════════════════════════════════════════ */
+function renderDayEntry() {
+  const admNotified = S.users.filter(u => u.role==='admin' && u.notify);
+  return `
+  <div class="g2" style="align-items:start">
+    <div class="gap-section">
+      <div class="card card-accent">
+        <div class="card-title">Select Event &amp; Day</div>
+        <div class="field"><label class="field-label">Event</label>
+          <select id="de-ev" onchange="syncDayEntry()">
+            <option value="">Choose an event…</option>
+            ${S.events.map(ev => {
+              const s = S.stores.find(x=>x.id===ev.storeId);
+              return `<option value="${ev.id}">${s?.name||'?'} — ${ev.startDate||''} (${ev.days.length}/3 days)</option>`;
+            }).join('')}
+          </select>
+        </div>
+        <div class="field"><label class="field-label">Day Number</label>
+          <select id="de-day" onchange="syncDayEntry()">
+            <option value="1">Day 1</option>
+            <option value="2">Day 2</option>
+            <option value="3">Day 3</option>
+          </select>
+        </div>
+        <div id="de-info" class="info-box" style="display:none;margin-top:4px"></div>
+        <div id="de-warn" class="notice notice-gold mt12" style="display:none">⚠ This day already has data — saving will overwrite it.</div>
+      </div>
+      <div class="card card-accent">
+        <div class="card-title">Sales Numbers</div>
+        <div class="g2">
+          <div class="field"><label class="field-label">Customers Seen</label><input type="number" id="de-c" min="0" placeholder="0" oninput="liveCalc()"></div>
+          <div class="field"><label class="field-label">Purchases Made</label><input type="number" id="de-p" min="0" placeholder="0" oninput="liveCalc()"></div>
+        </div>
+        <div class="g2">
+          <div class="field"><label class="field-label">$ Spent @ 10% Commission</label><input type="number" id="de-d10" min="0" step="0.01" placeholder="0.00" oninput="liveCalc()"></div>
+          <div class="field"><label class="field-label">$ Spent @ 5% Commission</label><input type="number" id="de-d5" min="0" step="0.01" placeholder="0.00" oninput="liveCalc()"></div>
+        </div>
+        <div id="live-calc" class="live-calc" style="display:none"></div>
+      </div>
+    </div>
+    <div class="gap-section">
+      <div class="card card-accent">
+        <div class="card-title">Lead Sources</div>
+        <p style="font-size:12px;color:var(--mist);margin-bottom:14px">Number of customers from each source</p>
+        ${SOURCES.map((src,i) => `<div class="field"><label class="field-label">${src}</label><input type="number" id="de-s${i}" min="0" placeholder="0"></div>`).join('')}
+      </div>
+      <div class="card card-accent">
+        <div class="card-title">Submit</div>
+        <div class="info-box mb12" style="font-size:13px">
+          <strong>Email notification:</strong> These admins will be notified on submit:
+          <div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:5px">
+            ${admNotified.length
+              ? admNotified.map(a=>`<span class="badge badge-jade">${a.name}</span>`).join('')
+              : '<span style="color:var(--mist)">None (notifications off)</span>'}
+          </div>
+          <div id="day3-note" style="display:none;margin-top:8px;font-weight:700;color:var(--green-dark)">
+            Day 3: A full 3-day summary will be emailed to admins.
+          </div>
+        </div>
+        <button class="btn-primary btn-full" id="submit-day-btn" onclick="submitDay()">Submit Day Data</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+function syncDayEntry() {
+  const evId = document.getElementById('de-ev')?.value;
+  const dn   = parseInt(document.getElementById('de-day')?.value)||1;
+  const info = document.getElementById('de-info');
+  const warn = document.getElementById('de-warn');
+  const note = document.getElementById('day3-note');
+  if (!evId || !info) return;
+  const ev = S.events.find(e => e.id===evId);
+  if (!ev) return;
+  const s = S.stores.find(x => x.id===ev.storeId);
+  info.style.display = '';
+  info.innerHTML = `<strong style="color:var(--green-dark)">${s?.name||'Event'}</strong> · ${ev.startDate||''} · Day ${dn} of 3`;
+  if (warn) warn.style.display = ev.days.find(d=>d.day===dn) ? '' : 'none';
+  if (note) note.style.display = dn===3 ? '' : 'none';
+}
+
+function liveCalc() {
+  const c   = parseFloat(document.getElementById('de-c')?.value)||0;
+  const p   = parseFloat(document.getElementById('de-p')?.value)||0;
+  const d10 = parseFloat(document.getElementById('de-d10')?.value)||0;
+  const d5  = parseFloat(document.getElementById('de-d5')?.value)||0;
+  const el  = document.getElementById('live-calc');
+  if (!el) return;
+  const comm = d10*.10 + d5*.05;
+  const cr   = c ? p/c*100 : null;
+  if (comm > 0 || cr !== null) {
+    el.style.display = 'flex';
+    el.innerHTML = (cr!==null?`<span>Close Rate: <strong>${pct(cr)}</strong></span>`:'') + (comm>0?`<span>Commission: <strong>${$f(comm)}</strong></span>`:'');
+  } else { el.style.display = 'none'; }
+}
+
+async function submitDay() {
+  const evId = document.getElementById('de-ev')?.value;
+  const dn   = parseInt(document.getElementById('de-day')?.value)||1;
+  if (!evId) { toast('Select an event.', 'err'); return; }
+  const customers = parseInt(document.getElementById('de-c')?.value)||0;
+  const purchases = parseInt(document.getElementById('de-p')?.value)||0;
+  if (!customers) { toast('Enter number of customers seen.', 'err'); return; }
+  const dollars10 = parseFloat(document.getElementById('de-d10')?.value)||0;
+  const dollars5  = parseFloat(document.getElementById('de-d5')?.value)||0;
+  const sources   = {};
+  SOURCES.forEach((s,i) => { sources[s] = parseInt(document.getElementById('de-s'+i)?.value)||0; });
+
+  const btn = document.getElementById('submit-day-btn');
+  if (btn) { btn.disabled=true; btn.textContent='Saving…'; }
+
+  try {
+    const dayRef = doc(db, 'events', evId, 'days', String(dn));
+    await setDoc(dayRef, {
+      day: dn, customers, purchases, dollars10, dollars5, sources,
+      enteredBy:    S.me.id,
+      enteredByName:S.me.name,
+      enteredAt:    serverTimestamp(),
+    });
+    // Call Vercel API route for email notification
+    await fetch('/api/day-entry', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ eventId: evId, day: dn }),
+    });
+    toast(`Day ${dn} saved! ${dn===3?'3-day summary emailed to admins.':'Admins notified.'}`);
+  } catch(err) {
+    toast(err.message, 'err');
+  } finally {
+    if (btn) { btn.disabled=false; btn.textContent=`Submit Day Data`; }
+  }
+}
+
+/* ══════════════════════════════════════════════
+   ADMIN PANEL
+══════════════════════════════════════════════ */
+function renderAdmin() {
+  const tab = S.adminTab;
+  return `
+  <div class="tab-bar">
+    <div class="tab${tab==='users'?' active':''}"  onclick="S.adminTab='users';R()">Users &amp; Roles</div>
+    <div class="tab${tab==='invite'?' active':''}" onclick="S.adminTab='invite';R()">Invite User</div>
+    <div class="tab${tab==='email'?' active':''}"  onclick="S.adminTab='email';loadEmailSettings();R()">Email Settings</div>
+    <div class="tab${tab==='perms'?' active':''}"  onclick="S.adminTab='perms';R()">Permissions</div>
+  </div>
+  ${tab==='users'  ? renderAdminUsers()  : ''}
+  ${tab==='invite' ? renderAdminInvite() : ''}
+  ${tab==='email'  ? renderEmailSettings() : ''}
+  ${tab==='perms'  ? renderAdminPerms()  : ''}`;
+}
+
+function renderAdminUsers() {
+  return `<div class="card">
+    <div class="tbl-wrap"><table>
+      <thead><tr><th>Name</th><th>Email</th><th>Phone</th><th>Role</th><th>Status</th><th>Notify</th><th>Actions</th></tr></thead>
+      <tbody>
+        ${S.users.length===0
+          ? '<tr><td colspan="7" style="text-align:center;padding:32px;color:var(--fog)">No users yet</td></tr>'
+          : S.users.map(u=>`<tr>
+            <td class="td-name">${u.name||'—'}</td>
+            <td style="color:var(--mist);font-size:13px">${u.email}</td>
+            <td style="color:var(--mist);font-size:13px">${u.phone||'—'}</td>
+            <td><span class="badge badge-${u.role==='admin'?'gold':'sapph'}">${u.role}</span></td>
+            <td><span class="badge badge-${u.active?'jade':'silver'}">${u.active?'Active':'Inactive'}</span></td>
+            <td><span style="color:${u.notify?'var(--green)':'var(--fog)'}">${u.notify?'On':'Off'}</span></td>
+            <td><div class="flex-gap" style="gap:6px">
+              <button class="btn-ghost btn-xs" onclick="toggleRole('${u.id}','${u.role}')">${u.role==='admin'?'→ Buyer':'→ Admin'}</button>
+              <button class="btn-outline btn-xs" onclick="toggleActive('${u.id}',${u.active})">${u.active?'Deactivate':'Activate'}</button>
+            </div></td>
+          </tr>`).join('')}
+      </tbody>
+    </table></div>
+  </div>`;
+}
+
+function renderAdminInvite() {
+  return `<div class="card" style="max-width:540px">
+    <div class="card-title">Invite New User</div>
+    <div class="notice notice-sapph mb16">
+      Enter the user's name and email. They will sign in with their @bebllp.com Google account.
+      You can then set their role below.
+    </div>
+    <div class="g2">
+      <div class="field"><label class="field-label">Full Name</label><input id="inv-name" placeholder="Jane Smith"></div>
+      <div class="field"><label class="field-label">Email (@bebllp.com)</label><input type="email" id="inv-email" placeholder="jane@bebllp.com"></div>
+    </div>
+    <div class="field" style="max-width:200px"><label class="field-label">Role</label>
+      <select id="inv-role"><option value="buyer">Buyer</option><option value="admin">Admin</option></select>
+    </div>
+    <button class="btn-primary" onclick="createInvite()">Create Account</button>
+  </div>`;
+}
+
+function renderAdminPerms() {
+  const rows = [
+    ['View Dashboard','✓','✓'],
+    ['Enter Day-End Data','✓','✓'],
+    ['Add Events','✓','✓'],
+    ['View All Events','✓','✓'],
+    ['Shipping Log','✓','✓'],
+    ['My Settings','✓','✓'],
+    ['Add / Delete Stores','✓','✗'],
+    ['Invite / Manage Users','✓','✗'],
+    ['Assign / Remove Roles','✓','✗'],
+    ['Historical Data Entry','✓','✗'],
+    ['Admin Panel','✓','✗'],
+    ['Email Notifications','Configurable','✗'],
+  ];
+  return `<div class="card">
+    <div class="card-title">Permission Matrix</div>
+    <div class="tbl-wrap"><table>
+      <thead><tr><th>Feature</th><th>Admin</th><th>Buyer</th></tr></thead>
+      <tbody>${rows.map(([f,a,b])=>`<tr>
+        <td style="font-weight:500">${f}</td>
+        <td style="font-size:16px;font-weight:900;color:${a==='✓'?'var(--green)':a==='✗'?'var(--red)':'var(--amber)'}">${a}</td>
+        <td style="font-size:16px;font-weight:900;color:${b==='✓'?'var(--green)':b==='✗'?'var(--red)':'var(--amber)'}">${b}</td>
+      </tr>`).join('')}</tbody>
+    </table></div>
+  </div>`;
+}
+
+/* ══════════════════════════════════════════════
+   EMAIL SETTINGS TAB
+══════════════════════════════════════════════ */
+function renderEmailSettings() {
+  const cfg = S.emailConfig || {};
+  const provider = cfg.provider || 'sendgrid';
+  return `
+  <div class="g2" style="align-items:start;gap:20px">
+    <div class="gap-section">
+      <div class="card card-accent">
+        <div class="card-title">Email Provider</div>
+        <p style="font-size:13px;color:var(--mist);margin-bottom:16px">
+          Choose how the portal sends notification emails. Credentials are stored
+          securely in your database and are never visible to buyers.
+        </p>
+        <div class="field">
+          <label class="field-label">Provider</label>
+          <select id="es-provider" onchange="switchEmailProvider(this.value)">
+            <option value="sendgrid" ${provider==='sendgrid'?'selected':''}>SendGrid</option>
+            <option value="twilio"   ${provider==='twilio'?'selected':''}>Twilio SendGrid</option>
+            <option value="resend"   ${provider==='resend'?'selected':''}>Resend</option>
+            <option value="mailgun"  ${provider==='mailgun'?'selected':''}>Mailgun</option>
+            <option value="smtp"     ${provider==='smtp'?'selected':''}>SMTP (Gmail / Workspace)</option>
+          </select>
+        </div>
+        <div id="es-fields">${buildProviderFields(provider, cfg)}</div>
+        <div class="field">
+          <label class="field-label">Send Notifications From (email address)</label>
+          <input id="es-from-email" type="email" value="${cfg.fromEmail||''}" placeholder="portal@bebllp.com">
+        </div>
+        <div class="field">
+          <label class="field-label">Sender Display Name</label>
+          <input id="es-from-name" value="${cfg.fromName||'Jewelry Buyer Portal'}" placeholder="Jewelry Buyer Portal">
+        </div>
+        <div class="flex-gap" style="gap:10px;margin-top:4px">
+          <button class="btn-primary" onclick="saveEmailSettings()">Save Settings</button>
+          <button class="btn-outline" onclick="testEmailSend()">Send Test Email to Me</button>
+        </div>
+        <div id="es-status" style="margin-top:12px;display:none"></div>
+      </div>
+    </div>
+
+    <div class="gap-section">
+      <div class="card card-accent">
+        <div class="card-title">Current Status</div>
+        ${cfg.provider ? `
+          <div class="notice notice-jade" style="margin-bottom:0">
+            ✓ Configured — <strong>${cfg.provider}</strong><br>
+            From: <strong>${cfg.fromEmail||'not set'}</strong>
+          </div>` : `
+          <div class="notice notice-gold" style="margin-bottom:0">
+            ⚠ Not yet configured — notifications will not send until you save settings here.
+          </div>`}
+      </div>
+
+      <div class="card card-accent">
+        <div class="card-title">How to Get Your API Key</div>
+        <div style="display:flex;flex-direction:column;gap:10px;font-size:13px">
+          <div style="padding:12px;background:var(--cream2);border-radius:var(--r)">
+            <div style="font-weight:700;margin-bottom:3px">SendGrid / Twilio SendGrid</div>
+            <div style="color:var(--mist)">Go to <strong>sendgrid.com</strong> → sign up free → Settings → API Keys → Create API Key → select "Mail Send" → copy the key starting with <code style="background:var(--cream3);padding:1px 4px;border-radius:3px">SG.</code></div>
+          </div>
+          <div style="padding:12px;background:var(--cream2);border-radius:var(--r)">
+            <div style="font-weight:700;margin-bottom:3px">Resend</div>
+            <div style="color:var(--mist)">Go to <strong>resend.com</strong> → sign up free → API Keys → Create → copy the key starting with <code style="background:var(--cream3);padding:1px 4px;border-radius:3px">re_</code></div>
+          </div>
+          <div style="padding:12px;background:var(--cream2);border-radius:var(--r)">
+            <div style="font-weight:700;margin-bottom:3px">Mailgun</div>
+            <div style="color:var(--mist)">Go to <strong>mailgun.com</strong> → Sending → Domains → your domain → API Keys → copy Private API key</div>
+          </div>
+          <div style="padding:12px;background:var(--cream2);border-radius:var(--r)">
+            <div style="font-weight:700;margin-bottom:3px">SMTP</div>
+            <div style="color:var(--mist)">Host: <code style="background:var(--cream3);padding:1px 4px;border-radius:3px">smtp.gmail.com</code> Port: <code style="background:var(--cream3);padding:1px 4px;border-radius:3px">587</code> — requires a Google App Password</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card card-accent">
+        <div class="card-title">When Emails Are Sent</div>
+        <div style="font-size:13px;color:var(--mist);line-height:2">
+          📧 <strong>Day report</strong> — immediately when a buyer submits day data<br>
+          📧 <strong>Day 3 summary</strong> — includes full 3-day totals<br>
+          📧 <strong>Daily morning report</strong> — 7am with all active events
+        </div>
+      </div>
+    </div>
+  </div>`;
+}
+
+function buildProviderFields(provider, cfg) {
+  if (provider === 'sendgrid' || provider === 'twilio') {
+    return `<div class="field">
+      <label class="field-label">API Key</label>
+      <input id="es-apikey" type="password" value="${cfg.apiKey||''}" placeholder="SG.xxxxxxxxxxxxxxxxxxxxxxxx" autocomplete="new-password">
+      <div style="font-size:11px;color:var(--mist);margin-top:4px">Starts with SG. — create one free at sendgrid.com</div>
+    </div>`;
+  }
+  if (provider === 'resend') {
+    return `<div class="field">
+      <label class="field-label">API Key</label>
+      <input id="es-apikey" type="password" value="${cfg.apiKey||''}" placeholder="re_xxxxxxxxxxxxxxxxxxxxxxxx" autocomplete="new-password">
+      <div style="font-size:11px;color:var(--mist);margin-top:4px">Starts with re_ — create one free at resend.com</div>
+    </div>`;
+  }
+  if (provider === 'mailgun') {
+    return `
+    <div class="field">
+      <label class="field-label">Private API Key</label>
+      <input id="es-apikey" type="password" value="${cfg.apiKey||''}" placeholder="key-xxxxxxxxxxxxxxxxxxxxxxxx" autocomplete="new-password">
+    </div>
+    <div class="field">
+      <label class="field-label">Mailgun Domain</label>
+      <input id="es-domain" value="${cfg.domain||''}" placeholder="mg.bebllp.com">
+    </div>`;
+  }
+  if (provider === 'smtp') {
+    return `
+    <div class="g2">
+      <div class="field"><label class="field-label">SMTP Host</label>
+        <input id="es-host" value="${cfg.host||'smtp.gmail.com'}">
+      </div>
+      <div class="field"><label class="field-label">Port</label>
+        <input id="es-port" value="${cfg.port||'587'}">
+      </div>
+    </div>
+    <div class="field"><label class="field-label">Username (email address)</label>
+      <input id="es-smtpuser" value="${cfg.smtpUser||''}" placeholder="portal@bebllp.com">
+    </div>
+    <div class="field"><label class="field-label">Password / App Password</label>
+      <input id="es-apikey" type="password" value="${cfg.apiKey||''}" placeholder="••••••••••••••••" autocomplete="new-password">
+    </div>`;
+  }
+  return '';
+}
+
+function switchEmailProvider(p) {
+  const el = document.getElementById('es-fields');
+  if (el) el.innerHTML = buildProviderFields(p, S.emailConfig||{});
+}
+
+async function loadEmailSettings() {
+  try {
+    const snap = await getDoc(doc(db,'settings','email'));
+    S.emailConfig = snap.exists() ? snap.data() : {};
+  } catch(e) { S.emailConfig = {}; }
+}
+
+async function saveEmailSettings() {
+  const provider   = document.getElementById('es-provider')?.value||'sendgrid';
+  const fromEmail  = (document.getElementById('es-from-email')?.value||'').trim();
+  const fromName   = (document.getElementById('es-from-name')?.value||'Jewelry Buyer Portal').trim();
+  const apiKey     = (document.getElementById('es-apikey')?.value||'').trim();
+  if (!fromEmail) { toast('Enter a sending email address.','err'); return; }
+  if (!apiKey)    { toast('Enter your API key or password.','err'); return; }
+
+  const cfg = { provider, fromEmail, fromName, apiKey, updatedBy:S.me.id, updatedAt:serverTimestamp() };
+  if (provider==='mailgun') cfg.domain = (document.getElementById('es-domain')?.value||'').trim();
+  if (provider==='smtp')    { cfg.host=(document.getElementById('es-host')?.value||'smtp.gmail.com').trim(); cfg.port=(document.getElementById('es-port')?.value||'587').trim(); cfg.smtpUser=(document.getElementById('es-smtpuser')?.value||'').trim(); }
+
+  try {
+    await setDoc(doc(db,'settings','email'), cfg);
+    S.emailConfig = cfg;
+    toast('Email settings saved!');
+    R();
+  } catch(err) { toast(err.message,'err'); }
+}
+
+async function testEmailSend() {
+  const st = document.getElementById('es-status');
+  if (st) { st.style.display=''; st.innerHTML=`<div class="notice notice-sapph" style="margin:0">Sending test email to ${S.me.email}…</div>`; }
+  try {
+    await fetch('/api/test-email', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ to: S.me.email }),
+    });
+    if (st) st.innerHTML=`<div class="notice notice-jade" style="margin:0">✓ Test email sent to ${S.me.email} — check your inbox!</div>`;
+  } catch(err) {
+    if (st) st.innerHTML=`<div class="notice notice-ruby" style="margin:0">✕ Failed: ${err.message}</div>`;
+  }
+}
+
+async function toggleRole(uid, currentRole) {
+  const newRole = currentRole==='admin' ? 'buyer' : 'admin';
+  try {
+    await updateDoc(doc(db,'users',uid), { role:newRole });
+    toast('Role updated.');
+  } catch(err) { toast(err.message,'err'); }
+}
+
+async function toggleActive(uid, currentActive) {
+  try {
+    await updateDoc(doc(db,'users',uid), { active:!currentActive });
+    toast('User status updated.');
+  } catch(err) { toast(err.message,'err'); }
+}
+
+async function createInvite() {
+  const name  = (document.getElementById('inv-name')?.value||'').trim();
+  const email = (document.getElementById('inv-email')?.value||'').trim().toLowerCase();
+  const role  = document.getElementById('inv-role')?.value||'buyer';
+  if (!name||!email) { toast('Enter name and email.','err'); return; }
+  if (!email.endsWith('@bebllp.com')) { toast('Must be a @bebllp.com email.','err'); return; }
+  if (S.users.find(u=>u.email===email)) { toast('User already exists.','err'); return; }
+  try {
+    // Pre-create profile — user will complete it on first Google sign-in
+    await addDoc(collection(db,'users'), {
+      name, email, role, active:true, notify:false, phone:'',
+      createdAt:serverTimestamp(), createdBy:S.me.id, invited:true,
+    });
+    toast(`Account created for ${email}. They can now sign in with Google.`);
+  } catch(err) { toast(err.message,'err'); }
+}
+
+/* ══════════════════════════════════════════════
+   STORES
+══════════════════════════════════════════════ */
+function renderStores() {
+  return `
+  <div class="notice notice-gold mb16" style="display:inline-block">Admin only — buyers cannot add or remove stores.</div>
+  <div class="sec-head">
+    <h2>Jewelry Stores</h2>
+    <button class="btn-primary" onclick="showForm('st-form')">+ Add Store</button>
+  </div>
+  <div id="st-form" class="card mb20" style="display:none;border:2px solid var(--green3)">
+    <div class="card-title">New Jewelry Store</div>
+    <div class="g3">
+      <div class="field"><label class="field-label">Store Name</label><input id="sf-name" placeholder="Premier Fine Jewelry"></div>
+      <div class="field"><label class="field-label">City</label><input id="sf-city" placeholder="Atlanta"></div>
+      <div class="field"><label class="field-label">State</label><input id="sf-state" placeholder="GA" maxlength="2" style="text-transform:uppercase"></div>
+    </div>
+    <div class="flex-gap">
+      <button class="btn-primary" onclick="saveStore()">Add Store</button>
+      <button class="btn-outline" onclick="hideForm('st-form')">Cancel</button>
+    </div>
+  </div>
+  <div class="card">
+    <div class="tbl-wrap"><table>
+      <thead><tr><th>Store</th><th>Location</th><th>Events</th><th>Status</th><th>Actions</th></tr></thead>
+      <tbody>
+        ${S.stores.length===0
+          ? '<tr><td colspan="5" style="text-align:center;padding:40px;color:var(--fog)">No stores yet. Add your first store above.</td></tr>'
+          : S.stores.map(s => {
+            const ec = S.events.filter(e=>e.storeId===s.id).length;
+            return `<tr>
+              <td class="td-name">◆ ${s.name}</td>
+              <td>${s.city}, ${s.state}</td>
+              <td>${ec}</td>
+              <td><span class="badge badge-${s.active?'jade':'silver'}">${s.active?'Active':'Inactive'}</span></td>
+              <td><div class="flex-gap" style="gap:6px">
+                <button class="btn-ghost btn-xs" onclick="toggleStore('${s.id}',${s.active})">${s.active?'Deactivate':'Activate'}</button>
+                <button class="btn-danger btn-xs" onclick="deleteStore('${s.id}')">Delete</button>
+              </div></td>
+            </tr>`;
+          }).join('')}
+      </tbody>
+    </table></div>
+  </div>`;
+}
+
+async function saveStore() {
+  const name  = (document.getElementById('sf-name')?.value||'').trim();
+  const city  = (document.getElementById('sf-city')?.value||'').trim();
+  const state = (document.getElementById('sf-state')?.value||'').trim().toUpperCase();
+  if (!name||!city||!state) { toast('Fill all store fields.','err'); return; }
+  try {
+    await addDoc(collection(db,'stores'), { name, city, state, active:true, createdAt:serverTimestamp(), createdBy:S.me.id });
+    toast('Store added.'); hideForm('st-form');
+  } catch(err) { toast(err.message,'err'); }
+}
+
+async function toggleStore(id, active) {
+  try {
+    await updateDoc(doc(db,'stores',id), { active:!active });
+    toast('Store updated.');
+  } catch(err) { toast(err.message,'err'); }
+}
+
+async function deleteStore(id) {
+  if (!confirm('Delete store? Events linked to this store will remain.')) return;
+  try {
+    await deleteDoc(doc(db,'stores',id));
+    toast('Store removed.');
+  } catch(err) { toast(err.message,'err'); }
+}
+
+/* ══════════════════════════════════════════════
+   HISTORICAL DATA
+══════════════════════════════════════════════ */
+function renderHistorical() {
+  const yrs  = ['2018','2019','2020','2021','2022','2023','2024'];
+  const mths = [['01','Jan'],['02','Feb'],['03','Mar'],['04','Apr'],['05','May'],['06','Jun'],['07','Jul'],['08','Aug'],['09','Sep'],['10','Oct'],['11','Nov'],['12','Dec']];
+  return `
+  <div class="notice notice-sapph mb20">Enter historical event data one day at a time. A new event record is created automatically if one doesn't exist for the selected store + date.</div>
+  <div class="g2" style="align-items:start">
+    <div class="card card-accent">
+      <div class="card-title">Event Details</div>
+      <div class="field"><label class="field-label">Jewelry Store</label>
+        <select id="h-store"><option value="">Select store…</option>
+          ${S.stores.map(s=>`<option value="${s.id}">${s.name} — ${s.city}, ${s.state}</option>`).join('')}
+        </select>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:10px">
+        <div class="field"><label class="field-label">Year</label>
+          <select id="h-yr">${yrs.map(y=>`<option${y==='2022'?' selected':''}>${y}</option>`).join('')}</select>
+        </div>
+        <div class="field"><label class="field-label">Month</label>
+          <select id="h-mo">${mths.map(([v,l])=>`<option value="${v}">${l}</option>`).join('')}</select>
+        </div>
+        <div class="field"><label class="field-label">Start Day</label>
+          <input type="number" id="h-sd" min="1" max="31" value="1">
+        </div>
+        <div class="field"><label class="field-label">Day #</label>
+          <select id="h-dn"><option value="1">1</option><option value="2">2</option><option value="3">3</option></select>
+        </div>
+      </div>
+      <hr class="div">
+      <div class="g2">
+        <div class="field"><label class="field-label">Customers Seen</label><input type="number" id="h-c" min="0" placeholder="0"></div>
+        <div class="field"><label class="field-label">Purchases Made</label><input type="number" id="h-p" min="0" placeholder="0"></div>
+      </div>
+      <div class="g2">
+        <div class="field"><label class="field-label">$ @ 10% Commission</label><input type="number" id="h-d10" min="0" step="0.01" placeholder="0"></div>
+        <div class="field"><label class="field-label">$ @ 5% Commission</label><input type="number" id="h-d5" min="0" step="0.01" placeholder="0"></div>
+      </div>
+      <button class="btn-primary btn-full" onclick="saveHistorical()">Save Historical Record</button>
+    </div>
+    <div class="card card-accent">
+      <div class="card-title">Lead Sources</div>
+      ${SOURCES.map((src,i)=>`<div class="field"><label class="field-label">${src}</label><input type="number" id="h-s${i}" min="0" placeholder="0"></div>`).join('')}
+      <hr class="div">
+      <div class="info-box" style="font-size:13px">
+        <strong>Bulk import:</strong> For large datasets contact your administrator to import via CSV. This form handles one event-day per submission.
+      </div>
+    </div>
+  </div>`;
+}
+
+async function saveHistorical() {
+  const sid = document.getElementById('h-store')?.value;
+  const yr  = document.getElementById('h-yr')?.value;
+  const mo  = document.getElementById('h-mo')?.value;
+  const sd  = String(document.getElementById('h-sd')?.value||'1').padStart(2,'0');
+  const dn  = parseInt(document.getElementById('h-dn')?.value)||1;
+  const c   = parseInt(document.getElementById('h-c')?.value)||0;
+  if (!sid||!c) { toast('Fill required fields.','err'); return; }
+  const startDate = `${yr}-${mo}-${sd}`;
+  const sources   = {};
+  SOURCES.forEach((s,i) => { sources[s] = parseInt(document.getElementById('h-s'+i)?.value)||0; });
+  const dayData = {
+    day:dn, customers:c,
+    purchases: parseInt(document.getElementById('h-p')?.value)||0,
+    dollars10: parseFloat(document.getElementById('h-d10')?.value)||0,
+    dollars5:  parseFloat(document.getElementById('h-d5')?.value)||0,
+    sources, historical:true,
+    enteredBy:S.me.id, enteredByName:S.me.name, enteredAt:serverTimestamp(),
+  };
+  try {
+    // Find or create the event
+    let evId;
+    const existing = S.events.find(e => e.storeId===sid && e.startDate===startDate);
+    if (existing) {
+      evId = existing.id;
+    } else {
+      const store = S.stores.find(s=>s.id===sid);
+      const ref = await addDoc(collection(db,'events'), {
+        storeId:sid, storeName:store?.name||'', startDate,
+        createdBy:S.me.id, createdAt:serverTimestamp(), historical:true,
+      });
+      evId = ref.id;
+    }
+    await setDoc(doc(db,'events',evId,'days',String(dn)), dayData);
+    toast('Historical record saved.');
+  } catch(err) { toast(err.message,'err'); }
+}
+
+/* ══════════════════════════════════════════════
+   SHIPPING
+══════════════════════════════════════════════ */
+function renderShipping() {
+  return `
+  <div class="sec-head">
+    <h2>Shipping Log <span style="font-size:14px;color:var(--fog);font-weight:400">(${S.shipments.length} records)</span></h2>
+    <button class="btn-primary" onclick="showForm('sh-form')">+ Log Shipment</button>
+  </div>
+  <div id="sh-form" class="card mb20" style="display:none;border:2px solid var(--green3)">
+    <div class="card-title">New Shipment</div>
+    <div class="g2">
+      <div class="field"><label class="field-label">Ship Date</label><input type="date" id="sh-date"></div>
+      <div class="field"><label class="field-label">Packages (auto-counted)</label><input type="text" id="sh-cnt" disabled placeholder="Detected from tracking numbers"></div>
+    </div>
+    <div class="field"><label class="field-label">Tracking Numbers — one per line</label>
+      <textarea id="sh-trk" rows="6"
+        placeholder="1Z999AA10123456784&#10;9400111899223481950920&#10;772605802259"
+        oninput="previewTracking()"></textarea>
+    </div>
+    <div id="sh-preview" style="display:none;margin-bottom:14px">
+      <label class="field-label">Detected Carriers</label>
+      <div id="sh-prev-items" style="background:var(--cream2);border-radius:var(--r);padding:12px 14px;display:flex;flex-direction:column;gap:7px"></div>
+    </div>
+    <div class="flex-gap">
+      <button class="btn-primary" onclick="saveShipment()">Save Shipment</button>
+      <button class="btn-outline" onclick="hideForm('sh-form')">Cancel</button>
+    </div>
+  </div>
+  ${S.shipments.length===0
+    ? `<div class="card"><div class="empty"><span class="empty-icon">📦</span><p>No shipping records yet.</p></div></div>`
+    : `<div class="card"><div class="tbl-wrap"><table>
+        <thead><tr><th>Date</th><th>Packages</th><th>Tracking Numbers</th><th>Logged By</th></tr></thead>
+        <tbody>${S.shipments.map(sh=>`<tr>
+          <td style="font-weight:700;white-space:nowrap">${sh.date||''}</td>
+          <td style="font-weight:700;color:var(--green)">${sh.packages||0}</td>
+          <td>${(sh.tracking||[]).map(t=>`<div style="display:flex;align-items:center;gap:8px;padding:3px 0">
+            ${carrierBadge(t.carrier)}<code style="font-size:12px;color:var(--ash)">${t.number}</code>
+          </div>`).join('')}</td>
+          <td style="font-size:13px;color:var(--mist)">${sh.submittedByName||sh.submittedBy||''}</td>
+        </tr>`).join('')}</tbody>
+      </table></div></div>`}`;
+}
+
+function previewTracking() {
+  const raw   = document.getElementById('sh-trk')?.value||'';
+  const lines = raw.split('\n').map(l=>l.trim()).filter(Boolean);
+  const cnt   = document.getElementById('sh-cnt');
+  const prev  = document.getElementById('sh-preview');
+  const items = document.getElementById('sh-prev-items');
+  if (cnt) cnt.value = lines.length||'';
+  if (!lines.length) { if(prev) prev.style.display='none'; return; }
+  if (prev) prev.style.display='';
+  if (items) items.innerHTML = lines.map(n=>`
+    <div style="display:flex;align-items:center;gap:10px">
+      ${carrierBadge(detectCarrier(n))}
+      <code style="font-size:13px;color:var(--ink)">${n}</code>
+    </div>`).join('');
+}
+
+async function saveShipment() {
+  const date  = document.getElementById('sh-date')?.value;
+  const raw   = document.getElementById('sh-trk')?.value||'';
+  const lines = raw.split('\n').map(l=>l.trim()).filter(Boolean);
+  if (!date||!lines.length) { toast('Enter date and at least one tracking number.','err'); return; }
+  const tracking = lines.map(n=>({ number:n, carrier:detectCarrier(n) }));
+  try {
+    await addDoc(collection(db,'shipments'), {
+      date, packages:tracking.length, tracking,
+      submittedBy:S.me.id, submittedByName:S.me.name,
+      submittedAt:serverTimestamp(),
+    });
+    toast(`Shipment logged — ${tracking.length} package(s).`);
+    hideForm('sh-form');
+  } catch(err) { toast(err.message,'err'); }
+}
+
+/* ══════════════════════════════════════════════
+   SETTINGS
+══════════════════════════════════════════════ */
+function renderSettings() {
+  const me = S.users.find(u=>u.id===S.me.id) || S.me;
+  return `
+  <div class="g2" style="align-items:start">
+    <div class="gap-section">
+      <div class="card card-accent">
+        <div class="card-title">My Profile</div>
+        ${S.me.photoURL ? `<img src="${S.me.photoURL}" style="width:56px;height:56px;border-radius:50%;margin-bottom:14px;display:block;border:2px solid var(--pearl)">` : ''}
+        <div class="field"><label class="field-label">Full Name</label><input id="s-name" value="${me.name||''}"></div>
+        <div class="field"><label class="field-label">Email</label><input value="${me.email||''}" disabled></div>
+        <div class="field"><label class="field-label">Mobile Phone (for 2FA)</label><input id="s-phone" value="${me.phone||''}" placeholder="+1 (555) 000-0000"></div>
+        <div class="flex-gap" style="gap:8px">
+          <button class="btn-primary btn-sm" onclick="saveProfile()">Save Profile</button>
+        </div>
+      </div>
+    </div>
+    <div class="gap-section">
+      <div class="card card-accent">
+        <div class="card-title">Email Notifications</div>
+        <p style="font-size:13px;color:var(--mist);margin-bottom:16px">Receive email reports when buyers submit day-end data. Day 3 reports include the full 3-day event summary.</p>
+        ${me.role==='admin' ? `
+          <div style="display:flex;align-items:center;justify-content:space-between;padding:14px 16px;background:var(--cream2);border-radius:var(--r);margin-bottom:16px;gap:12px">
+            <div>
+              <div style="font-weight:700;font-size:14px">Day-End Email Reports</div>
+              <div style="font-size:12px;color:var(--mist);margin-top:2px">Sent after each buyer submission</div>
+            </div>
+            <label class="toggle">
+              <input type="checkbox" ${me.notify?'checked':''} onchange="toggleNotify(this.checked)">
+              <span class="toggle-track"></span>
+            </label>
+          </div>
+        ` : `<div class="notice notice-sapph">Email notifications are only configurable for admin accounts.</div>`}
+      </div>
+      <div class="card card-accent">
+        <div class="card-title">Account Details</div>
+        <table><tbody>
+          ${[
+            ['Role', `<span class="badge badge-${me.role==='admin'?'gold':'sapph'}">${me.role||'buyer'}</span>`],
+            ['Status', `<span class="badge badge-${me.active?'jade':'silver'}">${me.active?'Active':'Inactive'}</span>`],
+            ['Sign-in', 'Google Workspace (@bebllp.com)'],
+          ].map(([k,v])=>`<tr>
+            <td style="color:var(--mist);font-size:12px;padding:9px 0;width:44%;border-bottom:1px solid var(--cream2)">${k}</td>
+            <td style="padding:9px 0;font-size:13px;border-bottom:1px solid var(--cream2)">${v}</td>
+          </tr>`).join('')}
+        </tbody></table>
+      </div>
+    </div>
+  </div>`;
+}
+
+async function saveProfile() {
+  const name  = (document.getElementById('s-name')?.value||'').trim();
+  const phone = (document.getElementById('s-phone')?.value||'').trim();
+  if (!name) { toast('Enter your name.','err'); return; }
+  try {
+    await updateDoc(doc(db,'users',S.me.id), { name, phone });
+    S.me = { ...S.me, name, phone };
+    toast('Profile updated.');
+  } catch(err) { toast(err.message,'err'); }
+}
+
+async function toggleNotify(val) {
+  try {
+    await updateDoc(doc(db,'users',S.me.id), { notify:val });
+    S.me = { ...S.me, notify:val };
+    toast('Notification preference saved.');
+  } catch(err) { toast(err.message,'err'); }
+}
+
+/* ══════════════════════════════════════════════
+   HELPERS
+══════════════════════════════════════════════ */
+function showForm(id) { const el=document.getElementById(id); if(el) el.style.display=''; }
+function hideForm(id) { const el=document.getElementById(id); if(el) el.style.display='none'; }
+
+// Expose functions to global scope for inline onclick handlers
+window.signInWithGoogle   = signInWithGoogle;
+window.doSignOut          = doSignOut;
+window.S                  = S;
+window.R                  = R;
+window.showForm           = showForm;
+window.hideForm           = hideForm;
+window.saveEvent          = saveEvent;
+window.deleteEvent        = deleteEvent;
+window.syncDayEntry       = syncDayEntry;
+window.liveCalc           = liveCalc;
+window.submitDay          = submitDay;
+window.toggleRole         = toggleRole;
+window.toggleActive       = toggleActive;
+window.createInvite       = createInvite;
+window.saveStore          = saveStore;
+window.toggleStore        = toggleStore;
+window.deleteStore        = deleteStore;
+window.saveHistorical     = saveHistorical;
+window.previewTracking    = previewTracking;
+window.saveShipment       = saveShipment;
+window.saveProfile        = saveProfile;
+window.toggleNotify       = toggleNotify;
+window.renderEmailSettings   = renderEmailSettings;
+window.switchEmailProvider   = switchEmailProvider;
+window.loadEmailSettings     = loadEmailSettings;
+window.saveEmailSettings     = saveEmailSettings;
+window.testEmailSend         = testEmailSend;
+
+</script>
+<style>
+/* ═══════════════════════════════════════════
+   ROOT & RESET  — Basecamp-inspired palette
+═══════════════════════════════════════════ */
+:root {
+  /* Basecamp's warm cream page background */
+  --page-bg:   #F5F0E8;
+  --cream:     #FAF7F2;
+  --cream2:    #F0EBE1;
+  --cream3:    #E8E1D5;
+
+  /* Text */
+  --ink:       #1D1D1B;
+  --ink2:      #333330;
+  --ash:       #4A4A45;
+  --mist:      #737368;
+  --fog:       #9E9E92;
+  --silver:    #C5C5BA;
+  --pearl:     #DDD9D0;
+
+  /* Basecamp forest green — primary action color */
+  --green:     #1D6B44;
+  --green2:    #26894F;   /* hover */
+  --green3:    #5FAD82;   /* light accent */
+  --green-pale:#E8F4EE;
+  --green-dark:#155234;
+
+  /* Status colors */
+  --red:       #B91C1C;
+  --red-pale:  #FEE2E2;
+  --amber:     #92400E;
+  --amber-pale:#FEF3C7;
+  --blue:      #1E40AF;
+  --blue-pale: #DBEAFE;
+
+  /* Sidebar — Basecamp uses a dark warm charcoal */
+  --sidebar-bg:    #2D3B2D;   /* dark forest */
+  --sidebar-hover: rgba(255,255,255,.08);
+  --sidebar-active:#3D5C3D;
+  --sidebar-text:  rgba(255,255,255,.70);
+  --sidebar-muted: rgba(255,255,255,.30);
+
+  --r:  8px;
+  --r2: 12px;
+  --r3: 20px;
+  --shadow-sm: 0 1px 3px rgba(0,0,0,0.10), 0 1px 2px rgba(0,0,0,0.06);
+  --shadow:    0 4px 12px rgba(0,0,0,0.10);
+  --shadow-lg: 0 10px 32px rgba(0,0,0,0.14);
+}
+
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+html { font-size: 15px; }
+body {
+  font-family: 'Lato', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  background: var(--page-bg);
+  color: var(--ink);
+  line-height: 1.6;
+  min-height: 100vh;
+}
+
+/* ═══════════════════════════════════════════
+   TYPOGRAPHY
+═══════════════════════════════════════════ */
+.serif { font-family: 'Lato', sans-serif; }
+h1 { font-size: 24px; font-weight: 900; letter-spacing: -0.3px; }
+h2 { font-size: 19px; font-weight: 700; }
+h3 { font-size: 16px; font-weight: 700; }
+h4 { font-size: 12px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--mist); }
+
+/* ═══════════════════════════════════════════
+   FORMS
+═══════════════════════════════════════════ */
+input, select, textarea {
+  width: 100%;
+  padding: 9px 13px;
+  border: 2px solid var(--pearl);
+  border-radius: var(--r);
+  background: var(--cream);
+  font-family: 'Lato', sans-serif;
+  font-size: 14px;
+  color: var(--ink);
+  outline: none;
+  transition: border-color .15s, box-shadow .15s;
+  -webkit-appearance: none;
+}
+input:focus, select:focus, textarea:focus {
+  border-color: var(--green);
+  box-shadow: 0 0 0 3px rgba(29,107,68,.12);
+  background: var(--cream);
+}
+input:disabled { background: var(--cream2); color: var(--fog); cursor: not-allowed; }
+select {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath fill='%23737368' d='M5 6L0 0h10z'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 12px center;
+  background-color: var(--cream);
+  padding-right: 32px;
+  cursor: pointer;
+}
+textarea { resize: vertical; min-height: 80px; }
+label.field-label {
+  display: block;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ash);
+  margin-bottom: 5px;
+}
+.field { margin-bottom: 14px; }
+
+/* ═══════════════════════════════════════════
+   BUTTONS
+═══════════════════════════════════════════ */
+button { cursor: pointer; font-family: 'Lato', sans-serif; font-size: 14px; font-weight: 700; border: none; border-radius: var(--r); transition: all .15s; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+
+.btn-primary {
+  background: var(--green);
+  color: #fff;
+  padding: 10px 22px;
+  letter-spacing: 0.01em;
+}
+.btn-primary:hover { background: var(--green2); box-shadow: 0 2px 8px rgba(29,107,68,.30); }
+.btn-primary:active { background: var(--green-dark); box-shadow: none; }
+
+.btn-ghost {
+  background: transparent;
+  color: var(--green);
+  border: 2px solid var(--green);
+  padding: 8px 20px;
+}
+.btn-ghost:hover { background: var(--green-pale); }
+
+.btn-outline {
+  background: var(--cream);
+  color: var(--ash);
+  border: 2px solid var(--pearl);
+  padding: 8px 18px;
+}
+.btn-outline:hover { background: var(--cream2); border-color: var(--silver); }
+
+.btn-danger { background: var(--red); color: white; padding: 8px 16px; }
+.btn-danger:hover { background: #991b1b; }
+.btn-jade { background: var(--green); color: white; padding: 8px 16px; }
+.btn-jade:hover { background: var(--green2); }
+
+.btn-google {
+  background: #fff;
+  color: #3c4043;
+  border: 1.5px solid var(--pearl);
+  padding: 11px 22px;
+  font-weight: 700;
+  font-size: 15px;
+  box-shadow: 0 1px 4px rgba(0,0,0,0.10);
+  margin-top: 8px;
+}
+.btn-google:hover { background: var(--cream2); box-shadow: 0 2px 8px rgba(0,0,0,0.14); }
+
+.btn-sm { padding: 6px 14px !important; font-size: 13px !important; }
+.btn-xs { padding: 4px 10px !important; font-size: 12px !important; }
+.btn-full { width: 100%; justify-content: center; }
+.btn-icon { padding: 8px 10px; background: var(--cream2); border: 1px solid var(--pearl); color: var(--mist); border-radius: var(--r); }
+.btn-icon:hover { background: var(--pearl); color: var(--ash); }
+
+/* ═══════════════════════════════════════════
+   CARDS
+═══════════════════════════════════════════ */
+.card {
+  background: var(--cream);
+  border-radius: var(--r2);
+  padding: 24px;
+  box-shadow: var(--shadow-sm);
+  border: 1px solid var(--pearl);
+}
+.card-sm { padding: 16px; }
+.card-title { font-size: 16px; font-weight: 900; margin-bottom: 18px; color: var(--ink); letter-spacing: -0.2px; }
+.card-accent { border-top: 3px solid var(--green); }
+
+/* ═══════════════════════════════════════════
+   BADGES
+═══════════════════════════════════════════ */
+.badge {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 3px 10px;
+  border-radius: 20px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+.badge-gold   { background: var(--amber-pale); color: var(--amber); }
+.badge-jade   { background: var(--green-pale); color: var(--green-dark); }
+.badge-ruby   { background: var(--red-pale);   color: var(--red); }
+.badge-sapph  { background: var(--blue-pale);  color: var(--blue); }
+.badge-silver { background: var(--cream2); color: var(--ash); border: 1px solid var(--pearl); }
+
+/* ═══════════════════════════════════════════
+   ALERTS / NOTICES
+═══════════════════════════════════════════ */
+.notice {
+  padding: 12px 16px;
+  border-radius: var(--r);
+  font-size: 14px;
+  border: 1px solid;
+  margin-bottom: 14px;
+}
+.notice-jade  { background: var(--green-pale); color: var(--green-dark); border-color: var(--green3); }
+.notice-ruby  { background: var(--red-pale);   color: var(--red);        border-color: #FECACA; }
+.notice-gold  { background: var(--amber-pale); color: var(--amber);      border-color: #FDE68A; }
+.notice-sapph { background: var(--blue-pale);  color: var(--blue);       border-color: #BFDBFE; }
+
+/* ═══════════════════════════════════════════
+   TABLES
+═══════════════════════════════════════════ */
+.tbl-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; }
+th {
+  text-align: left;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--mist);
+  padding: 10px 14px;
+  border-bottom: 2px solid var(--cream3);
+  white-space: nowrap;
+  background: var(--cream2);
+}
+th:first-child { border-radius: var(--r) 0 0 0; }
+th:last-child  { border-radius: 0 var(--r) 0 0; }
+td { padding: 12px 14px; border-bottom: 1px solid var(--cream2); vertical-align: middle; font-size: 14px; }
+tbody tr:last-child td { border-bottom: none; }
+tbody tr:hover td { background: var(--cream2); }
+.td-name { font-weight: 700; color: var(--ink); }
+.td-sub  { font-size: 12px; color: var(--mist); margin-top: 2px; }
+
+/* ═══════════════════════════════════════════
+   LAYOUT — SHELL
+═══════════════════════════════════════════ */
+.shell { display: flex; min-height: 100vh; }
+
+/* ── Sidebar ── */
+.sidebar {
+  width: 220px;
+  min-height: 100vh;
+  background: var(--sidebar-bg);
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  overflow-y: auto;
+}
+.sidebar-logo {
+  padding: 22px 18px 18px;
+  border-bottom: 1px solid rgba(255,255,255,.08);
+}
+.sidebar-logo .gem-mark {
+  font-size: 20px;
+  display: block;
+  margin-bottom: 8px;
+  color: #7EC8A0;
+}
+.sidebar-logo .app-name {
+  font-size: 16px;
+  font-weight: 900;
+  color: #fff;
+  display: block;
+  letter-spacing: 0.01em;
+}
+.sidebar-logo .app-sub {
+  font-size: 11px;
+  color: var(--sidebar-muted);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  margin-top: 2px;
+}
+.sidebar-nav { flex: 1; padding: 12px 8px; overflow-y: auto; }
+.nav-group-label {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: rgba(255,255,255,.22);
+  padding: 14px 10px 4px;
+}
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 7px;
+  color: var(--sidebar-text);
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all .13s;
+  margin-bottom: 1px;
+}
+.nav-item .ni-icon { font-size: 15px; width: 20px; text-align: center; flex-shrink: 0; }
+.nav-item:hover { background: var(--sidebar-hover); color: #fff; }
+.nav-item.active { background: var(--sidebar-active); color: #fff; }
+
+.sidebar-footer { padding: 14px; border-top: 1px solid rgba(255,255,255,.08); }
+.sidebar-user-name { font-size: 13px; font-weight: 700; color: rgba(255,255,255,.80); }
+.sidebar-user-role { font-size: 11px; color: var(--sidebar-muted); letter-spacing: 0.06em; text-transform: uppercase; margin: 2px 0 10px; }
+
+/* ── Main ── */
+.main { flex: 1; display: flex; flex-direction: column; overflow: hidden; min-width: 0; }
+.topbar {
+  background: var(--cream);
+  border-bottom: 1px solid var(--pearl);
+  padding: 13px 28px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
+  gap: 16px;
+}
+.topbar-title { font-size: 18px; font-weight: 900; color: var(--ink); letter-spacing: -0.3px; }
+.page { flex: 1; overflow-y: auto; padding: 26px 28px; }
+
+/* ═══════════════════════════════════════════
+   GRID HELPERS
+═══════════════════════════════════════════ */
+.g2 { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+.g3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 18px; }
+.g4 { display: grid; grid-template-columns: repeat(4,1fr); gap: 16px; }
+.g5 { display: grid; grid-template-columns: repeat(5,1fr); gap: 12px; }
+.g-auto { display: flex; flex-wrap: wrap; gap: 12px; }
+.flex { display: flex; align-items: center; }
+.flex-gap { display: flex; align-items: center; gap: 10px; }
+.flex-between { display: flex; align-items: center; justify-content: space-between; }
+.col2 { grid-column: span 2; }
+.mt4  { margin-top: 4px; }
+.mt8  { margin-top: 8px; }
+.mt12 { margin-top: 12px; }
+.mt16 { margin-top: 16px; }
+.mt20 { margin-top: 20px; }
+.mt24 { margin-top: 24px; }
+.mb8  { margin-bottom: 8px; }
+.mb12 { margin-bottom: 12px; }
+.mb16 { margin-bottom: 16px; }
+.mb20 { margin-bottom: 20px; }
+.mb24 { margin-bottom: 24px; }
+.gap-section { display: flex; flex-direction: column; gap: 20px; }
+
+/* ═══════════════════════════════════════════
+   STAT CARDS
+═══════════════════════════════════════════ */
+.stat-card {
+  background: var(--cream);
+  border-radius: var(--r2);
+  padding: 20px 22px;
+  border: 1px solid var(--pearl);
+  box-shadow: var(--shadow-sm);
+  position: relative;
+  overflow: hidden;
+}
+.stat-card::after {
+  content: '';
+  position: absolute;
+  top: 0; left: 0; right: 0;
+  height: 3px;
+  background: var(--green);
+}
+.stat-label { font-size: 11.5px; font-weight: 700; letter-spacing: 0.07em; text-transform: uppercase; color: var(--mist); margin-bottom: 7px; }
+.stat-val { font-size: 30px; font-weight: 900; color: var(--ink); line-height: 1; letter-spacing: -0.5px; }
+.stat-sub { font-size: 12px; color: var(--fog); margin-top: 5px; }
+
+/* ═══════════════════════════════════════════
+   PROGRESS BAR
+═══════════════════════════════════════════ */
+.pbar { height: 6px; background: var(--cream3); border-radius: 99px; overflow: hidden; }
+.pbar-fill { height: 100%; border-radius: 99px; background: var(--green); transition: width .4s ease; }
+.pbar-fill.jade { background: var(--green); }
+.pbar-fill.ruby { background: var(--red); }
+
+/* ═══════════════════════════════════════════
+   TOGGLE SWITCH
+═══════════════════════════════════════════ */
+.toggle-wrap { display: flex; align-items: center; gap: 10px; }
+.toggle { position: relative; width: 44px; height: 25px; flex-shrink: 0; }
+.toggle input { opacity: 0; width: 0; height: 0; }
+.toggle-track {
+  position: absolute; inset: 0;
+  background: var(--silver);
+  border-radius: 99px;
+  cursor: pointer;
+  transition: background .22s;
+}
+.toggle-track::before {
+  content: '';
+  position: absolute;
+  width: 19px; height: 19px;
+  left: 3px; top: 3px;
+  background: white;
+  border-radius: 50%;
+  transition: transform .22s;
+  box-shadow: 0 1px 3px rgba(0,0,0,.2);
+}
+.toggle input:checked + .toggle-track { background: var(--green); }
+.toggle input:checked + .toggle-track::before { transform: translateX(19px); }
+
+/* ═══════════════════════════════════════════
+   OTP INPUT
+═══════════════════════════════════════════ */
+.otp-row { display: flex; gap: 10px; justify-content: center; margin: 20px 0; }
+.otp-row input {
+  width: 50px; height: 58px;
+  text-align: center;
+  font-size: 26px;
+  font-weight: 900;
+  padding: 0;
+  border: 2px solid var(--pearl);
+  border-radius: var(--r);
+  background: var(--cream);
+  transition: border-color .15s, box-shadow .15s;
+}
+.otp-row input:focus { border-color: var(--green); box-shadow: 0 0 0 3px rgba(29,107,68,.12); }
+
+/* ═══════════════════════════════════════════
+   LOGIN SCREEN
+═══════════════════════════════════════════ */
+.login-wrap {
+  min-height: 100vh;
+  background: var(--sidebar-bg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  overflow: hidden;
+}
+.login-wrap::before {
+  content: '';
+  position: absolute;
+  width: 500px; height: 500px;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(126,200,160,.08) 0%, transparent 70%);
+  top: 50%; left: 50%;
+  transform: translate(-50%,-50%);
+  pointer-events: none;
+}
+.login-box {
+  background: var(--cream);
+  border-radius: var(--r3);
+  padding: 40px 38px;
+  width: 420px;
+  position: relative;
+  z-index: 1;
+  box-shadow: 0 20px 60px rgba(0,0,0,.25);
+}
+.login-gem {
+  width: 52px; height: 52px;
+  background: var(--green);
+  border-radius: 14px;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 22px;
+  color: white;
+  margin: 0 auto 16px;
+  box-shadow: 0 4px 16px rgba(29,107,68,.35);
+}
+.login-box h1 { text-align: center; font-size: 22px; margin-bottom: 4px; }
+.login-box p.sub { text-align: center; color: var(--mist); font-size: 14px; margin-bottom: 26px; }
+.login-demo-box {
+  margin-top: 18px;
+  background: var(--green-pale);
+  border-radius: var(--r);
+  padding: 14px 16px;
+  font-size: 13px;
+  border: 1px solid var(--green3);
+}
+.login-demo-label { font-weight: 700; color: var(--green-dark); letter-spacing: 0.06em; text-transform: uppercase; font-size: 10.5px; margin-bottom: 7px; }
+.demo-link { color: var(--green-dark); cursor: pointer; text-decoration: underline; line-height: 2; display: block; }
+.demo-link:hover { color: var(--green); }
+
+/* ═══════════════════════════════════════════
+   TOAST
+═══════════════════════════════════════════ */
+.toast-stack { position: fixed; top: 20px; right: 20px; z-index: 9999; display: flex; flex-direction: column; gap: 8px; }
+.toast {
+  padding: 12px 18px;
+  border-radius: var(--r);
+  font-size: 14px;
+  font-weight: 700;
+  box-shadow: var(--shadow-lg);
+  animation: t-in .22s ease;
+  max-width: 360px;
+  display: flex; align-items: center; gap: 9px;
+}
+.toast-ok  { background: var(--green);  color: white; }
+.toast-err { background: var(--red);    color: white; }
+.toast-inf { background: var(--blue);   color: white; }
+@keyframes t-in { from { transform: translateX(20px); opacity: 0; } to { transform: none; opacity: 1; } }
+
+/* ═══════════════════════════════════════════
+   SECTION HEADER
+═══════════════════════════════════════════ */
+.sec-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px; }
+.sec-head h2 { font-size: 18px; font-weight: 900; }
+
+/* ═══════════════════════════════════════════
+   TAB BAR
+═══════════════════════════════════════════ */
+.tab-bar { display: flex; border-bottom: 2px solid var(--pearl); margin-bottom: 22px; gap: 0; }
+.tab { padding: 10px 20px; font-size: 14px; font-weight: 700; color: var(--mist); cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -2px; transition: color .15s, border-color .15s; }
+.tab:hover { color: var(--ash); }
+.tab.active { color: var(--green-dark); border-bottom-color: var(--green); }
+
+/* ═══════════════════════════════════════════
+   DAY DOTS
+═══════════════════════════════════════════ */
+.day-dots { display: flex; gap: 5px; }
+.dd {
+  width: 26px; height: 26px;
+  border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 11px; font-weight: 700;
+}
+.dd-done  { background: var(--green); color: white; }
+.dd-empty { background: var(--cream2); color: var(--silver); border: 1.5px solid var(--pearl); }
+
+/* ═══════════════════════════════════════════
+   CARRIER LOGOS
+═══════════════════════════════════════════ */
+.c-ups   { background: #FFB500; color: #351C15; font-size: 10px; font-weight: 900; padding: 2px 7px; border-radius: 4px; display: inline-block; vertical-align: middle; letter-spacing: .05em; }
+.c-usps  { background: #004B87; color: white;   font-size: 10px; font-weight: 900; padding: 2px 7px; border-radius: 4px; display: inline-block; vertical-align: middle; }
+.c-fedex { background: #4D148C; color: #FF6600; font-size: 10px; font-weight: 900; padding: 2px 7px; border-radius: 4px; display: inline-block; vertical-align: middle; }
+.c-unk   { background: var(--cream2); color: var(--mist); font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 4px; display: inline-block; vertical-align: middle; border: 1px solid var(--pearl); }
+
+/* ═══════════════════════════════════════════
+   DIVIDER
+═══════════════════════════════════════════ */
+hr.div { border: none; border-top: 1px solid var(--pearl); margin: 18px 0; }
+
+/* ═══════════════════════════════════════════
+   EMPTY STATE
+═══════════════════════════════════════════ */
+.empty { text-align: center; padding: 56px 24px; color: var(--fog); }
+.empty-icon { font-size: 40px; display: block; margin-bottom: 12px; }
+
+/* Commission live calc */
+.live-calc { background: var(--green-pale); border-radius: var(--r); padding: 10px 14px; font-size: 13px; color: var(--green-dark); font-weight: 700; margin-top: -4px; margin-bottom: 14px; display: flex; gap: 24px; flex-wrap: wrap; border: 1px solid var(--green3); }
+
+/* Info highlight */
+.info-box { background: var(--amber-pale); border: 1px solid #FDE68A; border-radius: var(--r); padding: 13px 16px; font-size: 13px; color: var(--amber); }
+
+@media (max-width: 900px) {
+  .g4 { grid-template-columns: 1fr 1fr; }
+  .g3 { grid-template-columns: 1fr 1fr; }
+  .g5 { grid-template-columns: repeat(3,1fr); }
+}
+@media (max-width: 640px) {
+  .sidebar { display: none; }
+  .page { padding: 16px; }
+  .topbar { padding: 12px 16px; }
+  .login-box { padding: 28px 20px; width: 96vw; }
+}
+</style>
+
+</head>
+<body>
+<div id="app"><div style="display:flex;align-items:center;justify-content:center;height:100vh;font-family:Lato,sans-serif;color:#737368">Loading…</div></div>
+</body>
+</html>

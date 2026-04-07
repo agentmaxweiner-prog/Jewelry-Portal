@@ -1,0 +1,12 @@
+{
+  "name": "jewelry-buyer-portal",
+  "version": "1.0.0",
+  "description": "Estate Jewelry Buyer Portal",
+  "private": true,
+  "dependencies": {
+    "firebase-admin": "^12.0.0"
+  },
+  "engines": {
+    "node": "20.x"
+  }
+}
